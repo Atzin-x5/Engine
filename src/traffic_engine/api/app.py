@@ -8,6 +8,7 @@ from typing import Any
 
 from fastapi.encoders import jsonable_encoder
 from fastapi import Depends, FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect, status
+from fastapi.responses import JSONResponse
 from starlette.middleware.base import BaseHTTPMiddleware
 
 from ..domain.exceptions import (
@@ -20,9 +21,6 @@ from ..domain.exceptions import (
 from ..domain.models import SimulationExecutionMode
 from ..infrastructure import configure_logging, get_logger
 from .dependencies import Container, get_container
-
-
-logger = get_logger("api")
 from .schemas import (
     BoundingBoxResponse,
     CancelSimulationResponse,
@@ -35,6 +33,9 @@ from .schemas import (
     TopologyNodeResponse,
     TopologyResponse,
 )
+
+
+logger = get_logger("api")
 
 
 def _record_response(record: Any) -> SimulationRecordResponse:
@@ -124,6 +125,21 @@ def create_app() -> FastAPI:
         await container.shutdown()
         get_container.cache_clear()
 
+    @app.exception_handler(Exception)
+    async def _unhandled_exception_handler(request: Request, exc: Exception) -> JSONResponse:
+        request_id = getattr(request.state, "request_id", "-")
+        logger.exception(
+            "unhandled.exception id=%s method=%s path=%s error=%s",
+            request_id,
+            request.method,
+            request.url.path,
+            exc.__class__.__name__,
+        )
+        return JSONResponse(
+            status_code=500,
+            content={"detail": "Internal server error", "request_id": request_id},
+        )
+
     @app.get("/health")
     async def health() -> dict[str, str]:
         return {"status": "ok"}
@@ -132,7 +148,9 @@ def create_app() -> FastAPI:
     async def list_geographic_areas(
         container: Container = Depends(get_container),
     ) -> list[GeographicAreaSummaryResponse]:
+        logger.debug("list_geographic_areas.start")
         areas = container.list_geographic_areas.execute()
+        logger.info("list_geographic_areas.success count=%d", len(areas))
         return [
             GeographicAreaSummaryResponse(
                 area_id=area.area_id,
@@ -153,10 +171,18 @@ def create_app() -> FastAPI:
         area_id: str,
         container: Container = Depends(get_container),
     ) -> GeographicAreaTopologyResponse:
+        logger.debug("get_geographic_area_topology.start area_id=%s", area_id)
         try:
             area = container.get_geographic_area.execute(area_id)
         except GeographicAreaNotFoundError as exc:
+            logger.warning("get_geographic_area_topology.not_found area_id=%s", area_id)
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+        logger.info(
+            "get_geographic_area_topology.success area_id=%s nodes=%d edges=%d",
+            area_id,
+            area.node_count,
+            area.edge_count,
+        )
         return _topology_response(area)
 
     @app.post(
@@ -168,6 +194,14 @@ def create_app() -> FastAPI:
         request: CreateSimulationRequest,
         container: Container = Depends(get_container),
     ) -> SimulationRecordResponse:
+        logger.info(
+            "create_simulation.start area_id=%s initial_vehicles=%s max_vehicles=%s max_steps=%s execution_mode=%s",
+            request.area_id,
+            request.initial_vehicles,
+            request.max_vehicles,
+            request.max_steps,
+            request.execution_mode,
+        )
         try:
             record = container.create_simulation.execute(
                 area_id=request.area_id,
@@ -186,9 +220,24 @@ def create_app() -> FastAPI:
                 enable_lane_changes=request.enable_lane_changes,
             )
         except GeographicAreaNotFoundError as exc:
+            logger.warning(
+                "create_simulation.area_not_found area_id=%s detail=%s",
+                request.area_id,
+                exc,
+            )
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except SimulationConfigurationError as exc:
+            logger.warning(
+                "create_simulation.invalid_config area_id=%s detail=%s",
+                request.area_id,
+                exc,
+            )
             raise HTTPException(status_code=422, detail=str(exc)) from exc
+        logger.info(
+            "create_simulation.success area_id=%s simulation_id=%s",
+            request.area_id,
+            record.simulation_id,
+        )
         return _record_response(record)
 
     @app.get("/simulations/{simulation_id}", response_model=SimulationRecordResponse)
@@ -196,10 +245,19 @@ def create_app() -> FastAPI:
         simulation_id: str,
         container: Container = Depends(get_container),
     ) -> SimulationRecordResponse:
+        logger.debug("get_simulation.start simulation_id=%s", simulation_id)
         try:
-            return _record_response(container.get_simulation.execute(simulation_id))
+            record = container.get_simulation.execute(simulation_id)
         except SimulationNotFoundError as exc:
+            logger.warning("get_simulation.not_found simulation_id=%s", simulation_id)
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+        logger.info(
+            "get_simulation.success simulation_id=%s status=%s latest_step=%s",
+            simulation_id,
+            record.status.value,
+            record.latest_step,
+        )
+        return _record_response(record)
 
     @app.post(
         "/simulations/{simulation_id}/cancel",
@@ -209,12 +267,20 @@ def create_app() -> FastAPI:
         simulation_id: str,
         container: Container = Depends(get_container),
     ) -> CancelSimulationResponse:
+        logger.info("cancel_simulation.start simulation_id=%s", simulation_id)
         try:
             container.cancel_simulation.execute(simulation_id)
         except SimulationNotFoundError as exc:
+            logger.warning("cancel_simulation.not_found simulation_id=%s", simulation_id)
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except SimulationCancellationError as exc:
+            logger.warning(
+                "cancel_simulation.conflict simulation_id=%s detail=%s",
+                simulation_id,
+                exc,
+            )
             raise HTTPException(status_code=409, detail=str(exc)) from exc
+        logger.info("cancel_simulation.success simulation_id=%s", simulation_id)
         return CancelSimulationResponse(simulation_id=simulation_id, requested=True)
 
     @app.get(
@@ -225,12 +291,24 @@ def create_app() -> FastAPI:
         simulation_id: str,
         container: Container = Depends(get_container),
     ) -> list[SimulationStepResponse]:
+        logger.debug("list_simulation_steps.start simulation_id=%s", simulation_id)
         try:
             steps = container.list_simulation_steps.execute(simulation_id)
         except SimulationNotFoundError as exc:
+            logger.warning("list_simulation_steps.not_found simulation_id=%s", simulation_id)
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except SimulationNotReadyError as exc:
+            logger.warning(
+                "list_simulation_steps.not_ready simulation_id=%s detail=%s",
+                simulation_id,
+                exc,
+            )
             raise HTTPException(status_code=409, detail=str(exc)) from exc
+        logger.info(
+            "list_simulation_steps.success simulation_id=%s steps=%d",
+            simulation_id,
+            len(steps),
+        )
         return [
             SimulationStepResponse(
                 simulation_id=step.simulation_id,
@@ -244,23 +322,35 @@ def create_app() -> FastAPI:
 
     @app.websocket("/simulations/{simulation_id}/ws")
     async def simulation_ws(websocket: WebSocket, simulation_id: str) -> None:
+        logger.info("simulation_ws.connect simulation_id=%s", simulation_id)
         container = get_container()
         try:
             record = container.get_simulation.execute(simulation_id)
         except SimulationNotFoundError:
+            logger.warning("simulation_ws.not_found simulation_id=%s", simulation_id)
             await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
             return
 
         if record.status.value != "running":
+            logger.warning(
+                "simulation_ws.invalid_state simulation_id=%s status=%s",
+                simulation_id,
+                record.status.value,
+            )
             await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
             return
 
         await websocket.accept()
+        logger.info("simulation_ws.accepted simulation_id=%s", simulation_id)
         try:
             async for event in container.event_bus.subscribe(simulation_id):
                 await websocket.send_json(jsonable_encoder(event))
         except WebSocketDisconnect:
+            logger.info("simulation_ws.disconnected simulation_id=%s", simulation_id)
             return
+        except Exception:
+            logger.exception("simulation_ws.error simulation_id=%s", simulation_id)
+            raise
 
     return app
 
