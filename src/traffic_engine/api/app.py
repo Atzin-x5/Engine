@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import time
+import uuid
 from typing import Any
 
 from fastapi.encoders import jsonable_encoder
-from fastapi import Depends, FastAPI, HTTPException, WebSocket, WebSocketDisconnect, status
+from fastapi import Depends, FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect, status
+from starlette.middleware.base import BaseHTTPMiddleware
 
 from ..domain.exceptions import (
     GeographicAreaNotFoundError,
@@ -15,7 +18,11 @@ from ..domain.exceptions import (
     SimulationNotReadyError,
 )
 from ..domain.models import SimulationExecutionMode
+from ..infrastructure import configure_logging, get_logger
 from .dependencies import Container, get_container
+
+
+logger = get_logger("api")
 from .schemas import (
     BoundingBoxResponse,
     CancelSimulationResponse,
@@ -63,11 +70,56 @@ def _topology_response(area: Any) -> GeographicAreaTopologyResponse:
     )
 
 
+class RequestLoggingMiddleware(BaseHTTPMiddleware):
+    """Logs every HTTP request/response with a correlation id and latency."""
+
+    async def dispatch(self, request: Request, call_next):  # type: ignore[override]
+        request_id = request.headers.get("x-request-id") or uuid.uuid4().hex
+        request.state.request_id = request_id
+        client_host = request.client.host if request.client else "-"
+        start = time.perf_counter()
+        logger.info(
+            "request.start id=%s method=%s path=%s client=%s",
+            request_id,
+            request.method,
+            request.url.path,
+            client_host,
+        )
+        try:
+            response = await call_next(request)
+        except Exception:
+            elapsed_ms = (time.perf_counter() - start) * 1000
+            logger.exception(
+                "request.error id=%s method=%s path=%s elapsed_ms=%.2f",
+                request_id,
+                request.method,
+                request.url.path,
+                elapsed_ms,
+            )
+            raise
+
+        elapsed_ms = (time.perf_counter() - start) * 1000
+        response.headers["x-request-id"] = request_id
+        logger.info(
+            "request.end id=%s method=%s path=%s status=%s elapsed_ms=%.2f",
+            request_id,
+            request.method,
+            request.url.path,
+            response.status_code,
+            elapsed_ms,
+        )
+        return response
+
+
 def create_app() -> FastAPI:
+    configure_logging()
+    logger.info("Initialising Traffic Engine API")
     app = FastAPI(title="Traffic Engine API", version="0.1.0")
+    app.add_middleware(RequestLoggingMiddleware)
 
     @app.on_event("shutdown")
     async def _shutdown() -> None:
+        logger.info("Shutting down Traffic Engine API")
         container = get_container()
         await container.shutdown()
         get_container.cache_clear()
